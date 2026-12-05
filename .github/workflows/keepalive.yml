@@ -1,0 +1,75 @@
+# 账号保活：每天 1 次随机时间，star / fork / 浏览式 API 留痕
+# 部署：每个账号一个公开仓库，放本 workflow + PAT 存为 secret KEEPALIVE_TOKEN
+name: keepalive
+on:
+  schedule:
+    # 每天 UTC 4:30 起跑（美国东部深夜 → 像深夜刷 GitHub 的人）；
+    # GitHub 对 cron 有 ±几分钟抖动，天然去规律化。每账号改一个不同分钟。
+    - cron: "37 4 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write   # heartbeat commit 需要；star/fork 走 PAT 不受此限
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: false
+
+jobs:
+  act:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: keepalive
+        env:
+          GH_TOKEN: ${{ secrets.KEEPALIVE_TOKEN }}
+        run: |
+          set -euo pipefail
+          api() { curl -sf -H "Authorization: Bearer $GH_TOKEN" \
+                       -H "Accept: application/vnd.github+json" "$@"; }
+
+          # ── 目标池：按当天日期确定性选 1 个，7 天不重复 ──
+          # 全是活跃大库，star/fork 完全正常的用户行为
+          POOL=(
+            "octocat/Hello-World"  "microsoft/vscode"      "torvalds/linux"
+            "facebook/react"       "vuejs/core"            "python/cpython"
+            "rust-lang/rust"       "golang/go"             "nodejs/node"
+            "denoland/deno"        "ziglang/zig"           "tailwindlabs/tailwindcss"
+            "shadcn-ui/ui"         "vercel/next.js"        "honojs/hono"
+            "fastapi/fastapi"      "pola-rs/polars"        "charmbracelet/bubbletea"
+            "ohmyzsh/ohmyzsh"      "neovim/neovim"
+          )
+          DAY=$(date +%j)
+          TARGET=${POOL[$(( DAY % ${#POOL[@]} ))]}
+
+          # 1) star（幂等：已 star 时 204 静默）
+          api -X PUT "https://api.github.com/user/starred/$TARGET" \
+               -H "Content-Length: 0" && echo "starred $TARGET"
+
+          # 2) 偶尔换 star（模拟口味漂移，每 5 天 unstar 一个旧目标）
+          if [ $(( DAY % 5 )) -eq 0 ]; then
+            OLD=${POOL[$(( (DAY - 5) % ${#POOL[@]} ))]}
+            api -X DELETE "https://api.github.com/user/starred/$OLD" \
+                 && echo "unstarred $OLD (taste drift)" || true
+          fi
+
+          # 3) 每 12 天 fork 一次（fork 是很强的活跃信号）
+          #    fork 到自己账号，占的是账号自己的免费资源
+          if [ $(( DAY % 12 )) -eq 0 ]; then
+            api -X POST "https://api.github.com/repos/$TARGET/forks" -o /dev/null \
+                 && echo "forked $TARGET"
+          fi
+
+      - name: activity heartbeat   # 防止 60 天无仓库活动禁用 scheduled workflow
+        run: |
+          git config user.name  "${{ github.actor }}"
+          git config user.email "${{ github.actor }}@users.noreply.github.com"
+          # 只有工作日提交日志，避免 repo 自身变成每日一 commit 的死规律
+          if [ "$(date +%u)" -lt 6 ]; then
+            echo "$(date -u +%F) keepalive ok" >> .heartbeat.log
+            git add .heartbeat.log
+            git commit -m "chore: heartbeat" --quiet || true
+            git push
+          fi
